@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>WorldWarp Interactive</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  body { margin: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #222; color: #eee; display: flex; flex-direction: column; height: 100vh; }
+  #topbar { padding: 12px 16px; background: #111827; display: flex; justify-content: space-between; align-items: center; }
+  #content { flex: 1; display: flex; }
+  #streetview { flex: 1; height: 100vh; }
+  #map { flex: 1; height: 100vh; cursor: crosshair; }
+  #bottom { padding: 12px 16px; background: #111827; display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+  #players { flex: 1; font-size: 1.1rem; }
+  #status { font-weight: bold; color: #a0e0a0; }
+  #log { max-height: 140px; overflow-y: auto; font-size: 0.85rem; background: #111827; color: #adadad; padding: 6px; border-radius: 4px; flex: 1; }
+
+  .scoreboard {
+    display: flex; gap: 12px; flex-wrap: wrap; max-width: 100%;
+  }
+  .player-score {
+    background: #333;
+    padding: 6px 12px;
+    border-radius: 6px;
+    color: #eee;
+    font-weight: 600;
+  }
+  .player-score.current {
+    background: #12c452;
+    color: black;
+    font-weight: 700;
+    box-shadow: 0 0 5px 2px #12c452aa;
+  }
+  button {
+    padding: 8px 16px;
+    border-radius: 6px;
+    border: none;
+    background: #12c452;
+    color: black;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background 0.2s ease;
+  }
+  button:disabled {
+    background: #555;
+    cursor: not-allowed;
+  }
+  button:hover:not(:disabled) {
+    background: #0a9633;
+  }
+
+  /* Confetti container */
+  #confetti-canvas {
+    pointer-events: none;
+    position: fixed;
+    width: 100%; height: 100%;
+    top: 0; left: 0;
+    z-index: 9999;
+  }
+</style>
+
+<!-- Leaflet CSS & JS -->
+<link
+  rel="stylesheet"
+  href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+  crossorigin=""
+/>
+<script
+  src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+  crossorigin=""
+></script>
+
+<!-- Google Maps JS API with Street View -->
+<script src="https://maps.googleapis.com/maps/api/js?key=YourAPIKey"></script>
+
+<!-- Canvas-Confetti library for celebration -->
+<script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.6.0/dist/confetti.browser.min.js"></script>
+</head>
+<body>
+
+<div id="topbar">
+  <div><strong>WorldWarp</strong> – Multiplayer GeoGuessr style</div>
+  <div>
+    Player:
+    <input id="username" placeholder="name" style="width: 120px" />
+    <button id="joinBtn">Join</button>
+  </div>
+</div>
+
+<div id="content">
+  <div id="streetview"></div>
+  <div id="map"></div>
+</div>
+
+<div id="bottom">
+  <button id="guessBtn" disabled>Submit Guess</button>
+  <span id="status">Join a room to start.</span>
+  <div id="players" class="scoreboard"></div>
+  <div id="log"></div>
+</div>
+
+<canvas id="confetti-canvas"></canvas>
+
+<script>
+  let map = L.map('map').setView([20, 0], 2);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap contributors'
+  }).addTo(map);
+
+  let guessLatLng = null;  // Store user's clicked guess
+
+  // Add a temporary marker on click for guess
+  let marker = null;
+  map.on('click', (e) => {
+    if (!gameStarted || guessBtn.disabled) return;
+    guessLatLng = e.latlng;
+    if (!marker) {
+      marker = L.marker(e.latlng, {draggable:false}).addTo(map);
+    } else {
+      marker.setLatLng(e.latlng);
+    }
+    statusEl.textContent = `Selected guess at (${e.latlng.lat.toFixed(4)}, ${e.latlng.lng.toFixed(4)}) - click Submit Guess`;
+  });
+
+  // Google Street View panoramic viewer
+  let panorama;
+  function initStreetView(lat, lng) {
+    if (!panorama) {
+      panorama = new google.maps.StreetViewPanorama(
+        document.getElementById('streetview'),
+        { position: {lat, lng}, pov: {heading: 0, pitch: 0}, zoom: 1, addressControl: false, fullscreenControl: false }
+      );
+    } else {
+      panorama.setPosition({lat, lng});
+    }
+  }
+
+  let ws = null;
+  let currentLocation = null;
+  let myUsername = null;
+  let gameStarted = false;
+
+  const logEl = document.getElementById('log');
+  const statusEl = document.getElementById('status');
+  const playersEl = document.getElementById('players');
+  const joinBtn = document.getElementById('joinBtn');
+  const guessBtn = document.getElementById('guessBtn');
+
+  function log(msg) {
+    const line = document.createElement('div');
+    line.textContent = msg;
+    logEl.appendChild(line);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  // Render scoreboard with highlight for current user
+  function renderPlayers(players) {
+    playersEl.innerHTML = '';
+    players.forEach(p => {
+      const el = document.createElement('div');
+      el.className = 'player-score' + (p.username === myUsername ? ' current' : '');
+      el.textContent = `${p.username}: ${p.score} pts`;
+      playersEl.appendChild(el);
+    });
+  }
+
+  // Confetti celebration for good guess
+  function celebrate() {
+    const duration = 3 * 1000;
+    const animationEnd = Date.now() + duration;
+    const defaults = { startVelocity: 30, spread: 360, ticks: 60, zIndex: 1000 };
+
+    function randomInRange(min, max) {
+      return Math.random() * (max - min) + min;
+    }
+
+    const interval = setInterval(function() {
+      const timeLeft = animationEnd - Date.now();
+
+      if (timeLeft <= 0) {
+        return clearInterval(interval);
+      }
+
+      const particleCount = 50 * (timeLeft / duration);
+      // since particles fall down, start a bit higher than random
+      confetti(Object.assign({}, defaults, { particleCount, origin: { x: randomInRange(0.1, 0.3), y: Math.random() - 0.2 } }));
+      confetti(Object.assign({}, defaults, { particleCount, origin: { x: randomInRange(0.7, 0.9), y: Math.random() - 0.2 } }));
+    }, 250);
+  }
+
+  joinBtn.onclick = () => {
+    const username = document.getElementById('username').value.trim();
+    if (!username) {
+      alert('Enter a username');
+      return;
+    }
+    myUsername = username;
+
+    const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') +
+      location.host.replace(/:\d+$/, ':8000') + `/ws/${encodeURIComponent(username)}`;
+    ws = new WebSocket(wsUrl);
+
+    ws.onopen = () => {
+      log(`Connected as ${username}`);
+      statusEl.textContent = "Connected. Click on the map to make your guess.";
+      guessBtn.disabled = false;
+      gameStarted = true;
+    };
+
+    ws.onmessage = (event) => {
+      const msg = JSON.parse(event.data);
+
+      if (msg.type === "init" || msg.type === "new_round") {
+        currentLocation = msg.payload.location;
+        renderPlayers(msg.payload.players);
+        log(`New round started. Explore the street view.`);
+        initStreetView(currentLocation.lat, currentLocation.lng);
+        map.setView([20, 0], 2);
+        guessLatLng = null;
+        if (marker) {
+          map.removeLayer(marker);
+          marker = null;
+        }
+        statusEl.textContent = "Click on the map to select your guess.";
+        guessBtn.disabled = false;
+        gameStarted = true;
+      } else if (msg.type === "player_joined") {
+        renderPlayers(msg.payload.players);
+        log(`${msg.payload.username} joined the room.`);
+      } else if (msg.type === "player_left") {
+        renderPlayers(msg.payload.players);
+        log(`${msg.payload.username} left the room.`);
+      } else if (msg.type === "round_result") {
+        const loc = msg.payload.true_location;
+        log(`Round over! True location: ${loc.name} (${loc.lat.toFixed(2)}, ${loc.lng.toFixed(2)})`);
+        msg.payload.results.forEach(r => {
+          log(`${r.username} was ${r.distance_km} km away and earned ${r.points} pts (total ${r.total_score}).`);
+          if (r.username === myUsername && r.distance_km <= 50) {
+            celebrate();
+          }
+        });
+        map.setView([loc.lat, loc.lng], 7);
+        statusEl.textContent = "Round over. Waiting for new round...";
+        guessBtn.disabled = true;
+        gameStarted = false;
+      }
+    };
+
+    ws.onclose = () => {
+      log("Disconnected.");
+      statusEl.textContent = "Disconnected.";
+      guessBtn.disabled = true;
+      gameStarted = false;
+    };
+  };
+
+  guessBtn.onclick = () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!guessLatLng) {
+      alert("Please select a guess location by clicking on the map.");
+      return;
+    }
+    ws.send(JSON.stringify({
+      type: "guess",
+      payload: {
+        username: myUsername,
+        lat: guessLatLng.lat,
+        lng: guessLatLng.lng
+      }
+    }));
+    statusEl.textContent = "Guess submitted. Waiting for others...";
+    log(`You guessed: (${guessLatLng.lat.toFixed(2)}, ${guessLatLng.lng.toFixed(2)})`);
+    guessBtn.disabled = true;
+  };
+</script>
+</body>
+</html>
